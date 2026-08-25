@@ -12,6 +12,8 @@ from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
 import config
 
 DOWNLOAD_DIR = "downloads"
+DOWNLOAD_RETRIES = 2
+ALBUM_SCAN_LIMIT = 30
 SAVE_CMD = os.getenv("SAVE_CMD", ".save")
 
 logging.basicConfig(
@@ -50,7 +52,7 @@ def ttl_of(message):
 
 
 async def download_with_retry(message):
-    for _ in range(2):
+    for _ in range(DOWNLOAD_RETRIES):
         try:
             return await message.download_media(file=DOWNLOAD_DIR)
         except FloodWaitError as e:
@@ -75,12 +77,26 @@ async def archive_messages(targets, label):
         if not paths:
             return False
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        await client.send_file(
-            "me",
-            paths,
-            caption=f"{label}\n🕒 {stamp}",
-            force_document=False,
-        )
+        try:
+            await client.send_file(
+                "me",
+                paths,
+                caption=f"{label}\n🕒 {stamp}",
+                force_document=False,
+            )
+        except FloodWaitError as e:
+            wait = e.seconds + 1
+            log.warning("FloodWait on upload: sleeping %ss", wait)
+            await asyncio.sleep(wait)
+            await client.send_file(
+                "me",
+                paths,
+                caption=f"{label}\n🕒 {stamp}",
+                force_document=False,
+            )
+        except Exception:
+            log.exception("Upload failed (%s)", label)
+            return False
         log.info("Archived %d file(s) -> Saved Messages", len(paths))
         return True
     finally:
@@ -102,7 +118,7 @@ async def ttl_hunter(event):
         log.error("Failed to catch TTL media in %s", title)
 
 
-@client.on(events.NewMessage(outgoing=True, pattern=rf"^{re.escape(SAVE_CMD)}$"))
+@client.on(events.NewMessage(outgoing=True, pattern=rf"^{re.escape(SAVE_CMD)}\s*$"))
 async def save_command(event):
     reply = await event.get_reply_message()
     if reply is None:
@@ -113,7 +129,11 @@ async def save_command(event):
     if reply.grouped_id:
         targets = [
             m
-            async for m in client.iter_messages(event.chat_id, limit=30)
+            async for m in client.iter_messages(
+                event.chat_id,
+                limit=ALBUM_SCAN_LIMIT,
+                offset_id=reply.id + 1,
+            )
             if m.grouped_id == reply.grouped_id
         ]
         targets.sort(key=lambda m: m.id)
@@ -128,7 +148,7 @@ async def save_command(event):
     if ok:
         await event.edit(f"✅ {media_count} فایل در Saved Messages ذخیره شد")
     else:
-        await event.edit("❌ دانلود ناموفق بود")
+        await event.edit("❌ ذخیره ناموفق بود")
 
 
 async def run():
